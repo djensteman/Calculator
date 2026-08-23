@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Huishoudboekje</title>
+
+<!-- PWA / "toevoegen aan beginscherm" -->
+<link rel="manifest" href="manifest.json" />
+<meta name="theme-color" content="#1B1D21" />
+<link rel="icon" href="icon-192.png" />
+<link rel="apple-touch-icon" href="icon-192.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Huishoudboekje" />
+
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,wght@0,500;0,600;1,500&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+<style>
+  html, body { margin: 0; padding: 0; }
+  #root { min-height: 100vh; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+  // --- Lokale opslag-laag (vervangt de Claude-artifact window.storage API) ---
+  // Zelfde vorm als de originele API, maar bewaart alles in de browser (localStorage)
+  // van het apparaat waarop je de site opent.
+  window.storage = {
+    get: async (key) => {
+      const raw = localStorage.getItem("hb:" + key);
+      if (raw === null) throw new Error("not found");
+      return { key, value: raw, shared: false };
+    },
+    set: async (key, value) => {
+      localStorage.setItem("hb:" + key, value);
+      return { key, value, shared: false };
+    },
+    delete: async (key) => {
+      localStorage.removeItem("hb:" + key);
+      return { key, deleted: true, shared: false };
+    },
+    list: async (prefix) => {
+      const keys = Object.keys(localStorage)
+        .filter((k) => k.startsWith("hb:" + (prefix || "")))
+        .map((k) => k.slice(3));
+      return { keys };
+    },
+  };
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    });
+  }
+</script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useCallback, useRef } = React;
+
+const MONTHS_NL = ["januari","februari","maart","april","mei","juni","juli","augustus","september","oktober","november","december"];
+const MONTHS_ES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
+
+const EXPENSE_CATEGORIES = [
+  { id: "boodschappen", color: "#6B7A8F" },
+  { id: "wonen", color: "#8B5E3C" },
+  { id: "vervoer", color: "#4C7A6B" },
+  { id: "vrijetijd", color: "#B8842B" },
+  { id: "zorg", color: "#A63446" },
+  { id: "overig", color: "#6E6259" },
+];
+
+const INCOME_CATEGORIES = [
+  { id: "freelance", color: "#4C7A6B" },
+  { id: "bijverdienste", color: "#B8842B" },
+  { id: "overig", color: "#6E6259" },
+];
+
+const TRANSLATIONS = {
+  nl: {
+    appName: "Huishoudboekje", today: "vandaag", darkMode: "donkere modus", lightMode: "lichte modus",
+    expense: "Uitgave", extraIncome: "Extra inkomen", amount: "Bedrag", category: "Categorie",
+    description: "Omschrijving", date: "Datum", descPlaceholder: "bijv. weekboodschappen",
+    book: "Boeken", entries: "Boekingen", entryOne: "post", entryOther: "posten",
+    emptyTitle: "Nog niets geboekt deze maand.", emptyBody: "Voeg hierboven je eerste inkomst of uitgave toe.",
+    surplus: "overschot", deficit: "tekort",
+    salaryLabel: "Maandsalaris (basis)", salaryHint: "Alles hieronder wordt bij dit bedrag opgeteld of ervan afgetrokken.",
+    savingsLabel: "Sparen", savingsHint: "Dit bedrag zet je apart; het telt niet mee als besteedbaar.",
+    savingsGoalLabel: "Spaardoel", savingsGoalHint: "Het totaalbedrag dat je uiteindelijk wilt sparen.",
+    of: "van", noGoal: "Stel een doel in om je voortgang te zien.",
+    salaryRow: "Salaris", extraIncomeRow: "Extra inkomen", expensesRow: "Uitgaven", savingsRow: "Sparen",
+    categoryBreakdown: "Uitgaven per categorie", noExpenses: "Nog geen uitgaven geboekt.",
+    errAmount: "Vul een geldig bedrag in.", errDate: "Kies een datum.", errSave: "Opslaan is mislukt. Probeer het opnieuw.",
+    deleteLabel: "Verwijder boeking",
+    categories: { boodschappen: "Boodschappen", wonen: "Wonen", vervoer: "Vervoer", vrijetijd: "Vrije tijd", zorg: "Zorg", overig: "Overig", freelance: "Freelance", bijverdienste: "Bijverdienste" },
+    months: MONTHS_NL,
+  },
+  es: {
+    appName: "Presupuesto", today: "hoy", darkMode: "modo oscuro", lightMode: "modo claro",
+    expense: "Gasto", extraIncome: "Ingreso extra", amount: "Importe", category: "Categoría",
+    description: "Descripción", date: "Fecha", descPlaceholder: "p. ej. compra semanal",
+    book: "Registrar", entries: "Movimientos", entryOne: "movimiento", entryOther: "movimientos",
+    emptyTitle: "Todavía no hay nada registrado este mes.", emptyBody: "Añade arriba tu primer ingreso o gasto.",
+    surplus: "superávit", deficit: "déficit",
+    salaryLabel: "Salario mensual (base)", salaryHint: "Todo lo demás se suma o resta de este importe.",
+    savingsLabel: "Ahorro", savingsHint: "Este importe se aparta; no cuenta como disponible para gastar.",
+    savingsGoalLabel: "Objetivo de ahorro", savingsGoalHint: "El importe total que quieres ahorrar en total.",
+    of: "de", noGoal: "Define un objetivo para ver tu progreso.",
+    salaryRow: "Salario", extraIncomeRow: "Ingreso extra", expensesRow: "Gastos", savingsRow: "Ahorro",
+    categoryBreakdown: "Gastos por categoría", noExpenses: "Todavía no hay gastos registrados.",
+    errAmount: "Introduce un importe válido.", errDate: "Elige una fecha.", errSave: "No se pudo guardar. Inténtalo de nuevo.",
+    deleteLabel: "Eliminar movimiento",
+    categories: { boodschappen: "Supermercado", wonen: "Vivienda", vervoer: "Transporte", vrijetijd: "Ocio", zorg: "Salud", overig: "Otros", freelance: "Freelance", bijverdienste: "Trabajo extra" },
+    months: MONTHS_ES,
+  },
+};
+
+function fmtEUR(n, lang) {
+  return new Intl.NumberFormat(lang === "es" ? "es-ES" : "nl-NL", { style: "currency", currency: "EUR" }).format(n);
+}
+
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+function todayISO() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getColors(dark) {
+  return dark
+    ? { bg: "#1B1D21", binding: "#232629", hole: "#1B1D21", card: "#24272C", line: "#34373C", lineStrong: "#EDEAE7",
+        ink: "#EDEAE7", inkSoft: "#9A9DA3", muted: "#787B81", formBg: "#24272C", inputBg: "#1F2226", inputBorder: "#3A3D42",
+        green: "#4F9B76", greenBg: "#1E2B25", red: "#D0636E", redBg: "#301F22", ochre: "#D4A353", ochreBg: "#332A18" }
+    : { bg: "#EDEAE7", binding: "#E3DFD5", hole: "#EDEAE7", card: "#F5F3EE", line: "#D7D2C7", lineStrong: "#23262B",
+        ink: "#23262B", inkSoft: "#5B5F66", muted: "#8A8A83", formBg: "#F5F3EE", inputBg: "#FFFEFB", inputBorder: "#D7D2C7",
+        green: "#2F6E51", greenBg: "#E7F2EC", red: "#A63446", redBg: "#FBEAEC", ochre: "#B8842B", ochreBg: "#F3E7D2" };
+}
+
+function Huishoudboekje() {
+  const [loaded, setLoaded] = useState(false);
+  const [transactions, setTransactions] = useState([]);
+  const [salaryMap, setSalaryMap] = useState({});
+  const [savingsMap, setSavingsMap] = useState({});
+  const [savingsGoal, setSavingsGoal] = useState(0);
+  const [darkMode, setDarkMode] = useState(true);
+  const [lang, setLang] = useState("nl");
+  const [saveError, setSaveError] = useState(false);
+
+  const stateRef = useRef({});
+  useEffect(() => { stateRef.current = { transactions, salaryMap, savingsMap, savingsGoal, darkMode, lang }; });
+
+  const now = new Date();
+  const [viewYear, setViewYear] = useState(now.getFullYear());
+  const [viewMonth, setViewMonth] = useState(now.getMonth());
+  const monthKey = `${viewYear}-${viewMonth}`;
+
+  const [formType, setFormType] = useState("uitgave");
+  const [formAmount, setFormAmount] = useState("");
+  const [formCategory, setFormCategory] = useState(EXPENSE_CATEGORIES[0].id);
+  const [formDesc, setFormDesc] = useState("");
+  const [formError, setFormError] = useState("");
+  const [salaryInput, setSalaryInput] = useState("");
+  const [savingsInput, setSavingsInput] = useState("");
+  const [goalInput, setGoalInput] = useState("");
+
+  const t = TRANSLATIONS[lang];
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try { const r = await window.storage.get("transactions", false); if (mounted && r?.value) setTransactions(JSON.parse(r.value)); } catch (e) {}
+      try { const r = await window.storage.get("salaryMap", false); if (mounted && r?.value) setSalaryMap(JSON.parse(r.value)); } catch (e) {}
+      try { const r = await window.storage.get("savingsMap", false); if (mounted && r?.value) setSavingsMap(JSON.parse(r.value)); } catch (e) {}
+      try { const r = await window.storage.get("savingsGoal", false); if (mounted && r?.value) { const n = parseFloat(r.value); if (!isNaN(n)) setSavingsGoal(n); } } catch (e) {}
+      try { const r = await window.storage.get("lang", false); if (mounted && r?.value) setLang(r.value); } catch (e) {}
+      try { const r = await window.storage.get("theme", false); if (mounted && r?.value) setDarkMode(r.value === "dark"); } catch (e) {}
+      if (mounted) setLoaded(true);
+    })();
+    return () => { mounted = false; };
+  }, []);
+
+  useEffect(() => {
+    setSalaryInput(salaryMap[monthKey] != null ? String(salaryMap[monthKey]) : "");
+    setSavingsInput(savingsMap[monthKey] != null ? String(savingsMap[monthKey]) : "");
+  }, [monthKey, salaryMap, savingsMap]);
+
+  useEffect(() => {
+    setGoalInput(savingsGoal ? String(savingsGoal) : "");
+  }, [savingsGoal]);
+
+  useEffect(() => {
+    const flush = () => {
+      const s = stateRef.current;
+      try {
+        window.storage.set("transactions", JSON.stringify(s.transactions), false);
+        window.storage.set("salaryMap", JSON.stringify(s.salaryMap), false);
+        window.storage.set("savingsMap", JSON.stringify(s.savingsMap), false);
+        window.storage.set("savingsGoal", String(s.savingsGoal || 0), false);
+        window.storage.set("theme", s.darkMode ? "dark" : "light", false);
+        window.storage.set("lang", s.lang, false);
+      } catch (e) {}
+    };
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flush(); });
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, []);
+
+  const persistTransactions = useCallback(async (next) => {
+    try { const res = await window.storage.set("transactions", JSON.stringify(next), false); setSaveError(!res); }
+    catch (e) { setSaveError(true); }
+  }, []);
+
+  const persistSalary = useCallback(async (nextMap) => {
+    try { const res = await window.storage.set("salaryMap", JSON.stringify(nextMap), false); setSaveError(!res); }
+    catch (e) { setSaveError(true); }
+  }, []);
+
+  const persistSavings = useCallback(async (nextMap) => {
+    try { const res = await window.storage.set("savingsMap", JSON.stringify(nextMap), false); setSaveError(!res); }
+    catch (e) { setSaveError(true); }
+  }, []);
+
+  const commitGoal = (raw) => {
+    const num = parseFloat(String(raw).replace(",", "."));
+    const clean = !raw || isNaN(num) || num < 0 ? 0 : Math.round(num * 100) / 100;
+    setSavingsGoal(clean);
+    window.storage.set("savingsGoal", String(clean), false).then((res) => setSaveError(!res)).catch(() => setSaveError(true));
+  };
+
+  const toggleTheme = () => {
+    const next = !darkMode;
+    setDarkMode(next);
+    window.storage.set("theme", next ? "dark" : "light", false).catch(() => {});
+  };
+
+  const changeLang = (next) => {
+    if (next === lang) return;
+    setLang(next);
+    window.storage.set("lang", next, false).catch(() => {});
+  };
+
+  const commitSalary = (raw, map, setMap, persist) => {
+    const num = parseFloat(String(raw).replace(",", "."));
+    const clean = !raw || isNaN(num) ? 0 : Math.round(num * 100) / 100;
+    const next = { ...map, [monthKey]: clean };
+    setMap(next);
+    persist(next);
+  };
+
+  const addTransaction = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    const amountNum = parseFloat(formAmount.replace(",", "."));
+    if (!formAmount || isNaN(amountNum) || amountNum <= 0) { setFormError(t.errAmount); return; }
+    setFormError("");
+    const entry = { id: uid(), type: formType, amount: Math.round(amountNum * 100) / 100, category: formCategory, description: formDesc.trim(), date: todayISO() };
+    const next = [entry, ...transactions];
+    setTransactions(next);
+    persistTransactions(next);
+    setFormAmount("");
+    setFormDesc("");
+  };
+
+  const deleteTransaction = (id) => {
+    const next = transactions.filter((x) => x.id !== id);
+    setTransactions(next);
+    persistTransactions(next);
+  };
+
+  const switchType = (type) => {
+    setFormType(type);
+    setFormCategory(type === "uitgave" ? EXPENSE_CATEGORIES[0].id : INCOME_CATEGORIES[0].id);
+  };
+
+  const monthTransactions = useMemo(() => {
+    return transactions
+      .filter((x) => { const d = new Date(x.date + "T00:00:00"); return d.getFullYear() === viewYear && d.getMonth() === viewMonth; })
+      .sort((a, b) => (a.date < b.date ? 1 : -1));
+  }, [transactions, viewYear, viewMonth]);
+
+  const totals = useMemo(() => {
+    let extraIncome = 0, expense = 0;
+    monthTransactions.forEach((x) => { if (x.type === "inkomen") extraIncome += x.amount; else expense += x.amount; });
+    const salary = salaryMap[monthKey] || 0;
+    const savings = savingsMap[monthKey] || 0;
+    return { salary, extraIncome, expense, savings, balance: salary + extraIncome - expense - savings };
+  }, [monthTransactions, salaryMap, savingsMap, monthKey]);
+
+  const goalProgress = useMemo(() => {
+    const saved = Object.values(savingsMap).reduce((a, b) => a + (b || 0), 0);
+    const pct = savingsGoal > 0 ? Math.min(100, (saved / savingsGoal) * 100) : 0;
+    return { saved, pct };
+  }, [savingsMap, savingsGoal]);
+
+  const categoryBreakdown = useMemo(() => {
+    const map = {};
+    monthTransactions.forEach((x) => { if (x.type !== "uitgave") return; map[x.category] = (map[x.category] || 0) + x.amount; });
+    const entries = Object.entries(map).map(([id, amount]) => {
+      const cat = EXPENSE_CATEGORIES.find((cc) => cc.id === id);
+      return { id, amount, color: cat ? cat.color : "#6E6259" };
+    });
+    entries.sort((a, b) => b.amount - a.amount);
+    const max = entries.length ? entries[0].amount : 0;
+    return { entries, max };
+  }, [monthTransactions]);
+
+  const changeMonth = (delta) => {
+    let m = viewMonth + delta, y = viewYear;
+    if (m < 0) { m = 11; y -= 1; }
+    if (m > 11) { m = 0; y += 1; }
+    setViewMonth(m); setViewYear(y);
+  };
+
+  const categoryOptions = formType === "uitgave" ? EXPENSE_CATEGORIES : INCOME_CATEGORIES;
+  const c = getColors(darkMode);
+  const styles = buildStyles(c);
+
+  if (!loaded) {
+    return (
+      <div style={{ ...styles.loadingWrap, background: c.bg }}>
+        <div style={{ ...styles.loadingText, color: c.inkSoft }}>…</div>
+      </div>
+    );
+  }
+
+  const isSurplus = totals.balance >= 0;
+  const entryCount = monthTransactions.length;
+  const entryWord = entryCount === 1 ? t.entryOne : t.entryOther;
+
+  return (
+    <div style={{ ...styles.page, background: c.bg, color: c.ink }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,wght@0,500;0,600;1,500&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
+        * { box-sizing: border-box; }
+        .hb-row { transition: background 0.15s ease; }
+        .hb-row:hover { background: ${c.line}55; }
+        .hb-del { opacity: 0; transition: opacity 0.15s ease; }
+        .hb-row:hover .hb-del { opacity: 1; }
+        .hb-nav-btn { cursor: pointer; user-select: none; }
+        .hb-nav-btn:hover { color: ${c.ink}; }
+        .hb-type-btn, .hb-lang-btn { cursor: pointer; }
+        .hb-submit:hover { filter: brightness(1.08); }
+        .hb-bar-fill { transition: width 0.5s ease; }
+        @keyframes stampIn {
+          0% { transform: scale(1.4) rotate(-14deg); opacity: 0; }
+          60% { transform: scale(0.92) rotate(-7deg); opacity: 1; }
+          100% { transform: scale(1) rotate(-6deg); opacity: 1; }
+        }
+        .hb-stamp { animation: stampIn 0.5s cubic-bezier(.2,.9,.3,1.2); }
+        input, select { font-family: inherit; }
+        input::placeholder { color: ${c.muted}; }
+        @media (max-width: 720px) {
+          .hb-grid { grid-template-columns: 1fr !important; }
+          .hb-right { padding-left: 0 !important; border-left: none !important; margin-top: 32px; }
+          .hb-container { padding-left: 40px !important; }
+        }
+      `}</style>
+
+      <div style={{ ...styles.binding, background: c.binding, borderRight: `1px solid ${c.line}` }} aria-hidden="true">
+        {Array.from({ length: 14 }).map((_, i) => <div key={i} style={{ ...styles.hole, background: c.hole }} />)}
+      </div>
+
+      <div style={styles.container} className="hb-container">
+        <header style={styles.header}>
+          <div>
+            <h1 style={{ ...styles.title, color: c.ink }}>{t.appName}</h1>
+          </div>
+          <div style={styles.headerRight}>
+            <div style={{ ...styles.langToggle, borderColor: c.line }}>
+              <span className="hb-lang-btn" onClick={() => changeLang("nl")}
+                style={{ ...styles.langBtn, color: lang === "nl" ? c.ink : c.muted, borderColor: lang === "nl" ? c.ochre : "transparent" }}>NL</span>
+              <span className="hb-lang-btn" onClick={() => changeLang("es")}
+                style={{ ...styles.langBtn, color: lang === "es" ? c.ink : c.muted, borderColor: lang === "es" ? c.ochre : "transparent" }}>ES</span>
+            </div>
+            <div style={{ ...styles.monthNav, color: c.inkSoft }}>
+              <span className="hb-nav-btn" style={{ ...styles.navArrow, color: c.inkSoft }} onClick={() => changeMonth(-1)}>‹</span>
+              <span style={{ ...styles.navToday, borderColor: c.ochre, minWidth: 92, textAlign: "center" }} className="hb-nav-btn"
+                onClick={() => { setViewMonth(now.getMonth()); setViewYear(now.getFullYear()); }}>{t.months[viewMonth]} {viewYear}</span>
+              <span className="hb-nav-btn" style={{ ...styles.navArrow, color: c.inkSoft }} onClick={() => changeMonth(1)}>›</span>
+            </div>
+            <span className="hb-nav-btn" style={{ ...styles.navToday, borderColor: c.ochre, color: c.inkSoft }} onClick={toggleTheme}>
+              {darkMode ? t.lightMode : t.darkMode}
+            </span>
+          </div>
+        </header>
+
+        <div style={styles.grid} className="hb-grid">
+          <section style={styles.left}>
+            <div style={{ ...styles.form, background: c.formBg, border: `1px solid ${c.line}` }}>
+              <div style={styles.typeToggle}>
+                <button type="button" className="hb-type-btn" onClick={() => switchType("uitgave")}
+                  style={{ ...styles.typeBtn, borderColor: c.line, color: c.inkSoft, ...(formType === "uitgave" ? { background: c.red, borderColor: c.red, color: c.redBg } : {}) }}>
+                  {t.expense}
+                </button>
+                <button type="button" className="hb-type-btn" onClick={() => switchType("inkomen")}
+                  style={{ ...styles.typeBtn, borderColor: c.line, color: c.inkSoft, ...(formType === "inkomen" ? { background: c.green, borderColor: c.green, color: c.greenBg } : {}) }}>
+                  {t.extraIncome}
+                </button>
+              </div>
+
+              <div style={styles.formRow}>
+                <div style={styles.formField}>
+                  <label style={{ ...styles.label, color: c.muted }}>{t.amount}</label>
+                  <div style={{ ...styles.amountWrap, border: `1px solid ${c.inputBorder}`, background: c.inputBg }}>
+                    <span style={{ ...styles.amountPrefix, color: c.muted }}>€</span>
+                    <input type="text" inputMode="decimal" placeholder="0,00" value={formAmount}
+                      onChange={(e) => setFormAmount(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") addTransaction(e); }}
+                      style={{ ...styles.amountInput, color: c.ink }} />
+                  </div>
+                </div>
+                <div style={styles.formField}>
+                  <label style={{ ...styles.label, color: c.muted }}>{t.category}</label>
+                  <select value={formCategory} onChange={(e) => setFormCategory(e.target.value)}
+                    style={{ ...styles.select, border: `1px solid ${c.inputBorder}`, background: c.inputBg, color: c.ink }}>
+                    {categoryOptions.map((cat) => <option key={cat.id} value={cat.id}>{t.categories[cat.id]}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              <div style={styles.formRow}>
+                <div style={{ ...styles.formField, flex: 1 }}>
+                  <label style={{ ...styles.label, color: c.muted }}>{t.description}</label>
+                  <input type="text" placeholder={t.descPlaceholder} value={formDesc}
+                    onChange={(e) => setFormDesc(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") addTransaction(e); }}
+                    style={{ ...styles.textInput, border: `1px solid ${c.inputBorder}`, background: c.inputBg, color: c.ink }} />
+                </div>
+              </div>
+
+              {formError && <div style={{ ...styles.formErrorText, color: c.red }}>{formError}</div>}
+
+              <button type="button" onClick={addTransaction} className="hb-submit"
+                style={{ ...styles.submitBtn, background: formType === "uitgave" ? c.red : c.green, color: darkMode ? c.bg : "#FFFDF9" }}>
+                {t.book}
+              </button>
+            </div>
+
+            <div style={{ ...styles.ledgerHeaderRow, borderBottom: `1px solid ${c.lineStrong}` }}>
+              <span style={{ ...styles.ledgerColLabel, color: c.muted, marginBottom: 0 }}>{t.entries}</span>
+              <span style={{ ...styles.ledgerColLabel, color: c.muted, marginBottom: 0 }}>{entryCount} {entryWord}</span>
+            </div>
+
+            {entryCount === 0 ? (
+              <div style={{ ...styles.emptyState, borderBottom: `1px solid ${c.line}` }}>
+                <div style={{ ...styles.emptyTitle, color: c.inkSoft }}>{t.emptyTitle}</div>
+                <div style={{ ...styles.emptyBody, color: c.muted }}>{t.emptyBody}</div>
+              </div>
+            ) : (
+              <div style={styles.ledgerList}>
+                {monthTransactions.map((x) => {
+                  const cat = [...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES].find((cc) => cc.id === x.category);
+                  const dateObj = new Date(x.date + "T00:00:00");
+                  return (
+                    <div key={x.id} className="hb-row" style={{ ...styles.ledgerRow, borderBottom: `1px solid ${c.line}` }}>
+                      <span style={{ ...styles.catDot, background: cat ? cat.color : "#6E6259" }} />
+                      <div style={styles.rowMain}>
+                        <div style={{ ...styles.rowDesc, color: c.ink }}>{x.description || t.categories[x.category] || x.category}</div>
+                        <div style={{ ...styles.rowMeta, color: c.muted }}>{t.categories[x.category] || x.category} · {dateObj.getDate()} {t.months[dateObj.getMonth()].slice(0, 3)}</div>
+                      </div>
+                      <div style={{ ...styles.rowAmount, color: x.type === "inkomen" ? c.green : c.ink }}>
+                        {x.type === "inkomen" ? "+" : "−"}{fmtEUR(x.amount, lang)}
+                      </div>
+                      <button className="hb-del" onClick={() => deleteTransaction(x.id)} aria-label={t.deleteLabel} style={{ ...styles.delBtn, color: c.red }}>×</button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {saveError && <div style={{ ...styles.formErrorText, color: c.red }}>{t.errSave}</div>}
+          </section>
+
+          <aside style={{ ...styles.right, borderLeft: `1px solid ${c.line}` }} className="hb-right">
+            <div style={styles.stampCard}>
+              <div className="hb-stamp" style={{ ...styles.stamp, borderColor: isSurplus ? c.green : c.red, color: isSurplus ? c.green : c.red }}>
+                <div style={styles.stampLabel}>{isSurplus ? t.surplus : t.deficit}</div>
+                <div style={styles.stampAmount}>{fmtEUR(Math.abs(totals.balance), lang)}</div>
+              </div>
+            </div>
+
+            <div style={{ ...styles.salaryBox, background: c.formBg, border: `1px solid ${c.line}` }}>
+              <label style={{ ...styles.label, color: c.muted }}>{t.salaryLabel}</label>
+              <div style={{ ...styles.amountWrap, border: `1px solid ${c.inputBorder}`, background: c.inputBg, marginTop: 6 }}>
+                <span style={{ ...styles.amountPrefix, color: c.muted }}>€</span>
+                <input type="text" inputMode="decimal" placeholder="0,00" value={salaryInput}
+                  onChange={(e) => { setSalaryInput(e.target.value); commitSalary(e.target.value, salaryMap, setSalaryMap, persistSalary); }}
+                  style={{ ...styles.amountInput, color: c.ink }} />
+              </div>
+              <div style={{ ...styles.salaryHint, color: c.muted }}>{t.salaryHint}</div>
+            </div>
+
+            <div style={{ ...styles.salaryBox, background: c.formBg, border: `1px solid ${c.line}` }}>
+              <label style={{ ...styles.label, color: c.muted }}>{t.savingsLabel}</label>
+              <div style={{ ...styles.amountWrap, border: `1px solid ${c.inputBorder}`, background: c.inputBg, marginTop: 6 }}>
+                <span style={{ ...styles.amountPrefix, color: c.muted }}>€</span>
+                <input type="text" inputMode="decimal" placeholder="0,00" value={savingsInput}
+                  onChange={(e) => { setSavingsInput(e.target.value); commitSalary(e.target.value, savingsMap, setSavingsMap, persistSavings); }}
+                  style={{ ...styles.amountInput, color: c.ink }} />
+              </div>
+              <div style={{ ...styles.salaryHint, color: c.muted }}>{t.savingsHint}</div>
+            </div>
+
+            <div style={{ ...styles.salaryBox, background: c.formBg, border: `1px solid ${c.line}` }}>
+              <label style={{ ...styles.label, color: c.muted }}>{t.savingsGoalLabel}</label>
+              <div style={{ ...styles.amountWrap, border: `1px solid ${c.inputBorder}`, background: c.inputBg, marginTop: 6 }}>
+                <span style={{ ...styles.amountPrefix, color: c.muted }}>€</span>
+                <input type="text" inputMode="decimal" placeholder="0,00" value={goalInput}
+                  onChange={(e) => { setGoalInput(e.target.value); commitGoal(e.target.value); }}
+                  style={{ ...styles.amountInput, color: c.ink }} />
+              </div>
+              <div style={{ ...styles.salaryHint, color: c.muted }}>{t.savingsGoalHint}</div>
+
+              {savingsGoal > 0 ? (
+                <div style={styles.goalProgressBlock}>
+                  <div style={{ ...styles.catTrack, background: c.line, height: 8 }}>
+                    <div className="hb-bar-fill" style={{ ...styles.catFill, width: `${goalProgress.pct}%`, background: c.ochre }} />
+                  </div>
+                  <div style={styles.goalProgressText}>
+                    <span style={{ color: c.ink, fontFamily: "IBM Plex Mono, monospace" }}>
+                      {fmtEUR(goalProgress.saved, lang)} {t.of} {fmtEUR(savingsGoal, lang)}
+                    </span>
+                    <span style={{ color: c.ochre, fontFamily: "IBM Plex Mono, monospace", fontWeight: 500 }}>
+                      {Math.round(goalProgress.pct)}%
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ ...styles.goalNoneText, color: c.muted }}>{t.noGoal}</div>
+              )}
+            </div>
+
+            <div style={{ ...styles.summaryLine, borderBottom: `1px solid ${c.line}` }}>
+              <span style={{ ...styles.summaryLabel, color: c.inkSoft }}>{t.salaryRow}</span>
+              <span style={{ ...styles.summaryValueIncome, color: c.green }}>{fmtEUR(totals.salary, lang)}</span>
+            </div>
+            <div style={{ ...styles.summaryLine, borderBottom: `1px solid ${c.line}` }}>
+              <span style={{ ...styles.summaryLabel, color: c.inkSoft }}>{t.extraIncomeRow}</span>
+              <span style={{ ...styles.summaryValueIncome, color: c.green }}>+{fmtEUR(totals.extraIncome, lang)}</span>
+            </div>
+            <div style={{ ...styles.summaryLine, borderBottom: `1px solid ${c.line}` }}>
+              <span style={{ ...styles.summaryLabel, color: c.inkSoft }}>{t.savingsRow}</span>
+              <span style={{ ...styles.summaryValueSavings, color: c.ochre }}>−{fmtEUR(totals.savings, lang)}</span>
+            </div>
+            {categoryBreakdown.entries.map((cat) => (
+              <div key={cat.id} style={{ ...styles.summaryLine, borderBottom: `1px solid ${c.line}` }}>
+                <span style={{ ...styles.summaryLabel, color: c.inkSoft }}>
+                  <span style={{ ...styles.catDot, background: cat.color, display: "inline-block", marginRight: 7, verticalAlign: "middle" }} />
+                  {t.categories[cat.id] || cat.id}
+                </span>
+                <span style={{ ...styles.summaryValueExpense, color: c.red }}>−{fmtEUR(cat.amount, lang)}</span>
+              </div>
+            ))}
+            <div style={{ ...styles.summaryLine, borderTop: `2px solid ${c.lineStrong}`, borderBottom: "none", marginTop: 2, paddingTop: 12 }}>
+              <span style={{ ...styles.summaryLabel, color: c.ink, fontWeight: 500 }}>{isSurplus ? t.surplus : t.deficit}</span>
+              <span style={{ fontFamily: "IBM Plex Mono, monospace", fontWeight: 500, color: isSurplus ? c.green : c.red }}>
+                {fmtEUR(totals.balance, lang)}
+              </span>
+            </div>
+
+            <div style={styles.divider} />
+
+            <div style={{ ...styles.ledgerColLabel, color: c.muted }}>{t.categoryBreakdown}</div>
+            {categoryBreakdown.entries.length === 0 ? (
+              <div style={{ ...styles.emptyBodySmall, color: c.muted }}>{t.noExpenses}</div>
+            ) : (
+              <div style={styles.catList}>
+                {categoryBreakdown.entries.map((cat) => (
+                  <div key={cat.id} style={styles.catRow}>
+                    <div style={styles.catRowTop}>
+                      <span style={{ ...styles.catRowLabel, color: c.ink }}>{t.categories[cat.id] || cat.id}</span>
+                      <span style={{ ...styles.catRowAmount, color: c.inkSoft }}>{fmtEUR(cat.amount, lang)}</span>
+                    </div>
+                    <div style={{ ...styles.catTrack, background: c.line }}>
+                      <div className="hb-bar-fill" style={{ ...styles.catFill, width: `${categoryBreakdown.max ? (cat.amount / categoryBreakdown.max) * 100 : 0}%`, background: cat.color }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </aside>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function buildStyles(c) {
+  return {
+    page: { minHeight: "100vh", fontFamily: "Inter, sans-serif", position: "relative", transition: "background 0.2s ease, color 0.2s ease" },
+    loadingWrap: { minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "Inter, sans-serif" },
+    loadingText: { fontSize: 14, letterSpacing: "0.02em" },
+    binding: { position: "absolute", left: 0, top: 0, bottom: 0, width: 28, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "space-evenly" },
+    hole: { width: 8, height: 8, borderRadius: "50%", boxShadow: "inset 0 1px 2px rgba(0,0,0,0.25)" },
+    container: { maxWidth: 1080, margin: "0 auto", padding: "48px 32px 80px 60px" },
+    header: { display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginBottom: 36, flexWrap: "wrap", gap: 16 },
+    headerRight: { display: "flex", alignItems: "center", gap: 22, flexWrap: "wrap" },
+    langToggle: { display: "flex", gap: 4, border: "1px solid", borderRadius: 999, padding: 3 },
+    langBtn: { fontFamily: "IBM Plex Mono, monospace", fontSize: 11, fontWeight: 500, padding: "3px 9px", borderRadius: 999, border: "1px solid", cursor: "pointer", letterSpacing: "0.04em" },
+    eyebrow: { fontSize: 12, letterSpacing: "0.12em", textTransform: "uppercase", marginBottom: 6 },
+    title: { fontFamily: "Fraunces, serif", fontStyle: "italic", fontWeight: 500, fontSize: 34, margin: 0 },
+    monthNav: { display: "flex", alignItems: "center", gap: 18, fontFamily: "IBM Plex Mono, monospace", fontSize: 13 },
+    navArrow: { fontSize: 20, fontFamily: "Fraunces, serif" },
+    navToday: { textTransform: "uppercase", letterSpacing: "0.08em", fontSize: 11, borderBottom: "1px dashed", paddingBottom: 2, cursor: "pointer" },
+    grid: { display: "grid", gridTemplateColumns: "1fr 320px", gap: 40 },
+    left: {},
+    right: { paddingLeft: 32 },
+    form: { borderRadius: 4, padding: "20px 22px", marginBottom: 32 },
+    typeToggle: { display: "flex", gap: 8, marginBottom: 18 },
+    typeBtn: { fontFamily: "Inter, sans-serif", fontSize: 13, fontWeight: 500, padding: "7px 16px", borderRadius: 999, border: "1px solid", background: "transparent" },
+    formRow: { display: "flex", gap: 16, marginBottom: 14 },
+    formField: { flex: 1, display: "flex", flexDirection: "column", gap: 6 },
+    label: { fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase" },
+    amountWrap: { display: "flex", alignItems: "center", borderRadius: 3, padding: "0 10px" },
+    amountPrefix: { fontFamily: "IBM Plex Mono, monospace", fontSize: 14 },
+    amountInput: { border: "none", outline: "none", background: "transparent", fontFamily: "IBM Plex Mono, monospace", fontSize: 15, padding: "9px 8px", width: "100%" },
+    select: { borderRadius: 3, padding: "9px 10px", fontSize: 14 },
+    textInput: { borderRadius: 3, padding: "9px 10px", fontSize: 14, outline: "none" },
+    formErrorText: { fontSize: 12, marginBottom: 10 },
+    submitBtn: { border: "none", fontFamily: "Inter, sans-serif", fontWeight: 500, fontSize: 13, letterSpacing: "0.02em", padding: "10px 22px", borderRadius: 3, cursor: "pointer" },
+    ledgerHeaderRow: { display: "flex", justifyContent: "space-between", paddingBottom: 8, marginBottom: 4 },
+    ledgerColLabel: { fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: 10 },
+    ledgerList: {},
+    ledgerRow: { display: "flex", alignItems: "center", gap: 12, padding: "13px 4px" },
+    catDot: { width: 8, height: 8, borderRadius: "50%", flexShrink: 0 },
+    rowMain: { flex: 1, minWidth: 0 },
+    rowDesc: { fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
+    rowMeta: { fontSize: 12, marginTop: 2 },
+    rowAmount: { fontFamily: "IBM Plex Mono, monospace", fontSize: 14, fontWeight: 500, flexShrink: 0 },
+    delBtn: { border: "none", background: "transparent", fontSize: 18, cursor: "pointer", lineHeight: 1, padding: "0 2px", flexShrink: 0 },
+    emptyState: { padding: "32px 4px" },
+    emptyTitle: { fontFamily: "Fraunces, serif", fontStyle: "italic", fontSize: 17, marginBottom: 4 },
+    emptyBody: { fontSize: 13 },
+    emptyBodySmall: { fontSize: 13 },
+    stampCard: { display: "flex", justifyContent: "center", padding: "8px 0 24px" },
+    stamp: { width: 148, height: 148, borderRadius: "50%", border: "3px double currentColor", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", transform: "rotate(-6deg)", textAlign: "center" },
+    stampLabel: { fontFamily: "Fraunces, serif", fontStyle: "italic", fontWeight: 600, fontSize: 15, textTransform: "uppercase", letterSpacing: "0.06em" },
+    stampAmount: { fontFamily: "IBM Plex Mono, monospace", fontSize: 17, fontWeight: 500, marginTop: 6 },
+    salaryBox: { borderRadius: 4, padding: "14px 16px", marginBottom: 16 },
+    salaryHint: { fontSize: 11, marginTop: 8, lineHeight: 1.4 },
+    goalProgressBlock: { marginTop: 14 },
+    goalProgressText: { display: "flex", justifyContent: "space-between", fontSize: 12, marginTop: 7 },
+    goalNoneText: { fontSize: 11, marginTop: 10, fontStyle: "italic" },
+    summaryLine: { display: "flex", justifyContent: "space-between", padding: "9px 0", fontSize: 14 },
+    summaryLabel: {},
+    summaryValueIncome: { fontFamily: "IBM Plex Mono, monospace", fontWeight: 500 },
+    summaryValueExpense: { fontFamily: "IBM Plex Mono, monospace", fontWeight: 500 },
+    summaryValueSavings: { fontFamily: "IBM Plex Mono, monospace", fontWeight: 500 },
+    divider: { height: 24 },
+    catList: {},
+    catRow: { marginBottom: 14 },
+    catRowTop: { display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 5 },
+    catRowLabel: {},
+    catRowAmount: { fontFamily: "IBM Plex Mono, monospace" },
+    catTrack: { height: 5, borderRadius: 3, overflow: "hidden" },
+    catFill: { height: "100%", borderRadius: 3 },
+  };
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<Huishoudboekje />);
+</script>
+</body>
+</html>
